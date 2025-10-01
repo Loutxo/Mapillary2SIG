@@ -1,0 +1,1 @@
+-- Vues d'analyse (fraîcheur, % couverture) côté SQL si nécessaire

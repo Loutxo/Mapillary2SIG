@@ -1,0 +1,2 @@
+-- Placeholder pour initialisation PostGIS (si migration BDD)
+-- CREATE EXTENSION IF NOT EXISTS postgis;

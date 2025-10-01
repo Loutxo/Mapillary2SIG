@@ -1,0 +1,7 @@
+# Exemple de conteneur ETL avec GDAL (optionnel)
+FROM osgeo/gdal:alpine-normal-latest
+RUN apk add --no-cache python3 py3-pip
+COPY . /app
+WORKDIR /app
+RUN pip install -e .
+CMD ["python","-m","src.jobs.run_weekly"]

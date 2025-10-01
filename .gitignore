@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.env
+
+# Data
+data/uc_mapillary.gpkg
+data/scratch/**
+!data/.keep
+!data/input/.keep
+
+# Notebooks
+*.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
+
+#Github
+.github/workflows/

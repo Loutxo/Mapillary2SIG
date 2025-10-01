@@ -1,0 +1,17 @@
+[project]
+name = "mapillary-veille"
+version = "0.1.0"
+description = "Veille espace public avec données Mapillary (MVP local/QGIS)"
+requires-python = ">=3.10"
+dependencies = [
+  "pandas>=2.2.0",
+  "geopandas>=0.14.0",
+  "shapely>=2.0.0",
+  "pyproj>=3.6.0",
+  "fiona>=1.9.0",
+  "requests>=2.31.0",
+  "python-dotenv>=1.0.1",
+]
+
+[tool.black]
+line-length = 100

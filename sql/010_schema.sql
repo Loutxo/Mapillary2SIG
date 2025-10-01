@@ -1,0 +1,2 @@
+-- Schéma cible (à transposer 1:1 depuis GeoPackage si migration)
+-- Tables suggérées: voirie_uc, mly_sequences, mly_images, mly_objects, audit_rues

@@ -1,0 +1,42 @@
+mapillary-veille/
+├─ README.md
+├─ .gitignore
+├─ .env.example
+├─ pyproject.toml  # (ou uv.lock / requirements.txt)
+├─ Makefile
+├─ docker/
+│  ├─ docker-compose.yml   # (postgis + adminer, optionnel)
+│  └─ Dockerfile.gdal      # (si tu conteneurises l'ETL)
+├─ data/                   # (entrada/sortie locales .geojson/.gpkg)
+│  ├─ input/            # voirie OSM (QuickOSM), limites communales…
+│  ├─ scratch/          # sorties intermédiaires
+│  └─ uc_mapillary.gpkg # GeoPackage unique (toutes les couches)
+├─ sql/
+│  ├─ 001_init_postgis.sql
+│  ├─ 010_schema.sql       # tables & index
+│  └─ 020_views.sql        # vues (% couverture, fraîcheur)
+├─ src/
+│  ├─ config.py
+│  ├─ utils_geo.py
+│  ├─ export_qgis_styles/   # styles .qml/.sld (facultatif)
+│  ├─ mapillary/
+│  │  ├─ client.py         # appels API (images, sequences, detections)
+│  │  ├─ fetch_images.py   # extraction + pagination
+│  │  ├─ fetch_sequences.py
+│  │  ├─ fetch_detections.py
+│  │  └─ fetch_objects.py
+│  ├─ ingestion/
+│  │  ├─ load_voirie.py    # import couche voirie (SHP/GeoJSON -> PostGIS)
+│  │  └─ load_mapillary.py # normalisation + insert
+│  ├─ analysis/
+│  │  ├─ audit_couverture.py   # jointure spatiale rues↔séquences + fraicheur
+│  │  └─ anomalies.py          # règles: trous, ancienneté, basse couverture
+│  ├─ export/
+│  │  ├─ to_arcgis.py      # publication/maj Feature Service (si ArcGIS)
+│  │  └─ to_files.py       # CSV/GeoJSON/GeoPackage pour QGIS
+│  └─ jobs/
+│     ├─ run_daily.py
+│     └─ run_weekly.py
+├─ notebooks/              # exploration rapide
+└─ .github/workflows/
+   └─ etl.yml              # CI: lint + exécution jobs planifiés
