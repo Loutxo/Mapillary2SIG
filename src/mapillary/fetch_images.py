@@ -1,165 +1,315 @@
 # src/mapillary/fetch_images.py
 from __future__ import annotations
-from typing import Tuple, List, Dict, Any
-from datetime import datetime, timezone, timedelta
+
 import os
+import argparse
+from typing import List, Dict, Any, Optional
 
 import pandas as pd
 import geopandas as gpd
 from shapely.geometry import Point
-
+from shapely.geometry import box
+from shapely.ops import unary_union
+from dotenv import load_dotenv, find_dotenv
 from src.mapillary.client import MapillaryClient
-from src.config import MAP_TOKEN, BBOX, GPKG
-from src.utils_geo import save_layer
 
-# --------- paramètres ----------
-PAGE_LIMIT = 500              # cap API
-MAX_DEPTH = 5                 # tuilage max (quadtree)
-RECENT_DAYS = int(os.getenv("M2SIG_RECENT_DAYS", "30"))  # fenêtre glissante
-DEDUP_M = float(os.getenv("M2SIG_DEDUP_M", "50"))        # maille pour dédup (mètres)
-SAVE_ALL = os.getenv("M2SIG_SAVE_ALL_RECENT", "0") == "1"  # sauvegarder aussi toutes les images récentes (non dédupliquées)
+# ---------------------------
+# .env & utils
+# ---------------------------
 
-# --------- utils ----------
-def _recent_window_utc(days: int) -> tuple[str, str]:
-    """Fenêtre glissante [now-days, now] en ISO8601 UTC."""
-    end = datetime.now(timezone.utc).replace(microsecond=0)
-    start = end - timedelta(days=days)
-    return start.isoformat().replace("+00:00", "Z"), end.isoformat().replace("+00:00", "Z")
+MAX_AREA = 0.0095  # limite API ~0.01 deg²
+def _load_mask_polygon(gpkg_path: str, layer_name: str, buffer_m: float = 0.0):
+     g = gpd.read_file(gpkg_path, layer=layer_name)
+     if g.empty:
+         raise RuntimeError(f"Masque vide: {layer_name}")
+     # Harmonise en EPSG:4326
+     if g.crs is None:
+         g = g.set_crs(4326)
+     elif g.crs.to_epsg() != 4326:
+         g = g.to_crs(4326)
+     # Polygon/MultiPolygon → union ; sinon buffer en m
+     if g.geom_type.isin(["Polygon","MultiPolygon"]).any():
+         return unary_union(g.geometry)
+     g3857 = g.to_crs(3857)
+     geom_3857 = unary_union(g3857.buffer(buffer_m).geometry)
+     return gpd.GeoSeries([geom_3857], crs=3857).to_crs(4326).iloc[0]
 
-def _parse_bbox(s: str) -> Tuple[float, float, float, float]:
-    a = [float(x.strip()) for x in str(s).split(",")]
-    if len(a) != 4:
-        raise ValueError("BBOX doit être 'minx,miny,maxx,maxy'")
-    return a[0], a[1], a[2], a[3]
+def _tiles_for_bbox(bbx):
+     minx,miny,maxx,maxy = bbx
+     area = (maxx-minx)*(maxy-miny)
+     if area <= MAX_AREA:
+         return [bbx]
+     # découpe en colonnes
+     import math
+     ncols = math.ceil(area / MAX_AREA)
+     dx = (maxx - minx) / ncols
+     return [(minx+i*dx, miny, minx+(i+1)*dx, maxy) for i in range(ncols)]
 
-def _split_bbox(minx, miny, maxx, maxy):
-    mx = (minx + maxx) / 2.0
-    my = (miny + maxy) / 2.0
-    return [
-        (minx, miny, mx,   my),
-        (mx,   miny, maxx, my),
-        (minx, my,   mx,   maxy),
-        (mx,   my,   maxx, maxy),
-    ]
+def _tiles_for_mask(mask_geom):
+     tiles = _tiles_for_bbox(mask_geom.bounds)
+     return [t for t in tiles if box(*t).intersects(mask_geom)]
 
-def _get_seq_id(seq_raw):
-    if isinstance(seq_raw, dict):
-        return seq_raw.get("id")
-    return seq_raw
+def _load_env() -> None:
+    dotenv_path = find_dotenv(usecwd=True)
+    print(f"[env] .env: {dotenv_path or '(non trouvé)'}")
+    load_dotenv(dotenv_path=dotenv_path or None, override=False)
 
-def _fetch_one_bbox(cli: MapillaryClient, bb: Tuple[float,float,float,float],
-                    start_iso: str, end_iso: str) -> tuple[list[dict], bool, int]:
-    """Retourne (rows, hit_cap, pages) pour un bbox"""
-    minx, miny, maxx, maxy = bb
-    rows: List[Dict[str,Any]] = []
-    pages = 0
-    after = None
-    while True:
-        params = {
-            "fields": "id,geometry,captured_at,created_at,sequence",
-            "bbox": f"{minx},{miny},{maxx},{maxy}",
-            "limit": PAGE_LIMIT,
-            "image_type": "regular",
-            # filtre temporel: fenêtre glissante
-            "start_captured_at": start_iso,
-            "end_captured_at":   end_iso,
-        }
-        if after:
-            params["after"] = after
-        js = cli.get("images", params)
-        data = js.get("data", [])
-        pages += 1
 
-        for it in data:
-            coords = (it.get("geometry") or {}).get("coordinates")
-            if not coords:
-                continue
-            cap = it.get("captured_at")
-            cre = it.get("created_at")
-            ts  = cap or cre  # fallback: si captured_at manque
-            rows.append({
-                "image_id": it.get("id"),
-                "sequence_id": _get_seq_id(it.get("sequence")),
-                "captured_at": ts,    # on garde la chaîne brute
-                "created_at":  cre,
-                "geometry": Point(coords[0], coords[1]),
-            })
+def _parse_bbox(b: Optional[str]) -> Optional[List[float]]:
+    if not b:
+        return None
+    parts = [p.strip() for p in b.split(",")]
+    if len(parts) != 4:
+        return None
+    try:
+        return [float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3])]
+    except Exception:
+        return None
 
-        after = (js.get("paging") or {}).get("cursors", {}).get("after")
-        if not after:
-            break
 
-    hit_cap = (pages == 1 and len(rows) == PAGE_LIMIT)
-    return rows, hit_cap, pages
+def _bbox() -> List[float]:
+    raw = os.getenv("BBOX") or os.getenv("COMMUNE_BBOX")
+    bb = _parse_bbox(raw)
+    if not bb:
+        print(f"[env] BBOX raw={os.getenv('BBOX')!r}, COMMUNE_BBOX raw={os.getenv('COMMUNE_BBOX')!r}")
+        raise SystemExit("BBOX non défini dans l'environnement (.env) — format minx,miny,maxx,maxy")
+    return bb
 
-# --------- main ----------
-def run():
-    cli = MapillaryClient(MAP_TOKEN)
-    minx, miny, maxx, maxy = _parse_bbox(BBOX)
-    start_iso, end_iso = _recent_window_utc(RECENT_DAYS)
 
-    # Quadtree sur pile
-    stack = [(minx, miny, maxx, maxy, 0)]
-    seen = set()
-    out_rows: List[Dict[str,Any]] = []
-    total_pages = 0
-    tiles = 0
+def _recent_window() -> tuple[pd.Timestamp, pd.Timestamp]:
+    days = int(os.getenv("M2SIG_RECENT_DAYS", "3650"))
+    end = pd.Timestamp.utcnow()
+    start = end - pd.Timedelta(days=days)
+    return (start, end)
 
+def _parse_ts(val):
+    """Convertit un champ date Mapillary en Timestamp UTC (devine s/ms/us ou ISO)."""
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return pd.NaT
+    try:
+        # numérique -> deviner l'unité
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            v = int(val)
+            # bornes grossières : s ~ 1e9, ms ~ 1e12, us ~ 1e15
+            if v >= 1_000_000_000_000_000:  # >= 1e15 → microsecondes
+                return pd.to_datetime(v, unit="us", utc=True, errors="coerce")
+            elif v >= 1_000_000_000_000:    # >= 1e12 → millisecondes
+                return pd.to_datetime(v, unit="ms", utc=True, errors="coerce")
+            else:                           # sinon → secondes
+                return pd.to_datetime(v, unit="s", utc=True, errors="coerce")
+        # chaîne ISO 8601
+        return pd.to_datetime(str(val), utc=True, errors="coerce")
+    except Exception:
+        return pd.NaT
+
+# ---------------------------
+# Normalisation item image
+# ---------------------------
+
+def _ensure_fields(it: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Normalise un item 'image' de l'API :
+    - 'sequence' peut être un dict {'id': ...} ou directement un str '...'
+    - 'computed_geometry' prioritaire, sinon 'geometry'
+    - 'captured_at' parsé en UTC ; si absent → NaT
+    Retourne None si pas de coordonnées valides.
+    """
+    # Séquence → seq_id
+    seq = it.get("sequence", None)
+    if isinstance(seq, dict):
+        seq_id = seq.get("id")
+    elif isinstance(seq, str):
+        seq_id = seq
+    else:
+        seq_id = None
+
+    # Géométrie
+    coords = None
+    if isinstance(it.get("computed_geometry"), dict):
+        coords = it["computed_geometry"].get("coordinates")
+    if coords is None and isinstance(it.get("geometry"), dict):
+        coords = it["geometry"].get("coordinates")
+    if not (isinstance(coords, (list, tuple)) and len(coords) >= 2):
+        return None
+
+    ts_raw = _parse_ts(
+    it.get("captured_at")
+    or it.get("computed_captured_at")
+    or it.get("exif_timestamp")
+    )
+    ts = pd.to_datetime(ts_raw, utc=True, errors="coerce") if ts_raw else pd.NaT
+
+    return {
+        "image_id": it.get("id"),
+        "sequence_id": seq_id,
+        "captured_at": ts,
+        "geometry": Point(float(coords[0]), float(coords[1])),
+    }
+
+
+def _dedup_by_distance(gdf: gpd.GeoDataFrame, meters: float) -> gpd.GeoDataFrame:
+    """
+    Déduplication simple: 1 image par cellule ~meters en EPSG:3857 (approx. m).
+    Si 'captured_at' existe, on préfère la plus récente.
+    """
+    if gdf.empty:
+        return gdf
+    w = gdf.to_crs(3857)
+    step = max(1.0, float(meters))
+    w["_cell"] = (w.geometry.x // step).astype("int64").astype(str) + "_" + (w.geometry.y // step).astype("int64").astype(str)
+    if "captured_at" in w.columns:
+        w = w.sort_values("captured_at", ascending=False)
+    w = w.drop_duplicates(subset=["_cell"])
+    return w.drop(columns=["_cell"]).to_crs(4326)
+
+def split_bbox(bbox, max_area=0.0095):
+    """Découpe bbox (minx, miny, maxx, maxy) en sous-bbox <= max_area (deg²)."""
+    minx, miny, maxx, maxy = [float(x) for x in bbox]
+    def area(bb): return (bb[2]-bb[0]) * (bb[3]-bb[1])
+    stack = [(minx, miny, maxx, maxy)]
+    out = []
     while stack:
-        a, b, c, d, depth = stack.pop()
-        tiles += 1
-        rows, hit_cap, pages = _fetch_one_bbox(cli, (a, b, c, d), start_iso, end_iso)
-        total_pages += pages
+        bb = stack.pop()
+        if area(bb) <= max_area:
+            out.append(bb); continue
+        x1,y1,x2,y2 = bb
+        w, h = (x2-x1), (y2-y1)
+        if w >= h:
+            xm = x1 + w/2
+            stack += [(x1,y1,xm,y2), (xm,y1,x2,y2)]
+        else:
+            ym = y1 + h/2
+            stack += [(x1,y1,x2,ym), (x1,ym,x2,y2)]
+    return out
 
-        # dédup simple d'ID (au cas de chevauchements de tuiles)
-        for r in rows:
-            if r["image_id"] in seen:
-                continue
-            seen.add(r["image_id"])
-            out_rows.append(r)
+# ---------------------------
+# Fetch
+# ---------------------------
 
-        # si cap atteint et qu'on peut sous-diviser: split en 4
-        if hit_cap and depth < MAX_DEPTH:
-            for sub in _split_bbox(a, b, c, d):
-                stack.append((*sub, depth + 1))
+def fetch_images_bbox(cli: MapillaryClient, bbox: List[float], page_limit: int = 1000) -> List[Dict[str, Any]]:
+    """
+    Télécharge toutes les images intersectant la BBOX via Graph API (pagination incluse).
+    """
+    fields = "id,sequence,computed_geometry,geometry,captured_at,computed_captured_at,exif_timestamp"
+    params = {
+        "bbox": ",".join(str(x) for x in bbox),
+        "fields": fields,
+        "limit": int(page_limit),
+    }
 
-    # DataFrame initial (WGS84)
-    gdf = gpd.GeoDataFrame(out_rows, crs="EPSG:4326")
+    total_raw = 0
+    total_norm = 0
+    pages = 0
+    items: List[Dict[str, Any]] = []
 
-    # Forcer la conversion en datetime, les erreurs deviendront NaT (Not a Time)
-    gdf["captured_at"] = pd.to_datetime(gdf["captured_at"], errors="coerce", utc=True)
-    
-    save_layer(gdf, GPKG, "mly_images")
-    print(f"[mly_images] {len(gdf)} images uniques, tiles={tiles}, pages={total_pages}")
+    for page in cli.paginate("images", params):
+        pages += 1
+        total_raw += len(page)
+        for it in page:
+            norm = _ensure_fields(it)
+            if norm:
+                items.append(norm)
+                total_norm += 1
 
-    # Sauvegarde brute optionnelle (toutes images du mois glissant)
-    if SAVE_ALL:
-        save_layer(gdf, GPKG, "mly_images_all_recent")
+    print(f"[api] pages={pages}, items bruts={total_raw}, normalisés={total_norm}")
+    return items
 
-    # ---------- DÉDUP: 1 image la plus récente par maille DEDUP_M ----------
-    # 1) reprojection métrique
-    gdf_m = gdf.to_crs("EPSG:3812")
 
-    # 2) timestamp utilisable pour tri (captured_at OU created_at)
-    ts = pd.to_datetime(gdf["captured_at"], errors="coerce", utc=True)
-    if "created_at" in gdf.columns:
-        ts = ts.fillna(pd.to_datetime(gdf["created_at"], errors="coerce", utc=True))
-    gdf_m["ts"] = ts
+def _save_gpkg(gdf: gpd.GeoDataFrame, out_path: str, layer: str) -> None:
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    gdf.to_file(out_path, layer=layer, driver="GPKG")
 
-    # 3) index de maille (grille carrée simple)
-    gdf_m["cx"] = (gdf_m.geometry.x // DEDUP_M).astype("int64")
-    gdf_m["cy"] = (gdf_m.geometry.y // DEDUP_M).astype("int64")
 
-    # 4) garder par maille l’image la plus récente
-    gdf_m = gdf_m.sort_values("ts", ascending=False)
-    gdf_m = gdf_m.drop_duplicates(subset=["cx","cy"], keep="first")
+def run() -> None:
+    _load_env()
 
-    # 5) retour WGS84 + nettoyage
-    keep_cols = [c for c in ["image_id","sequence_id","captured_at","created_at"] if c in gdf.columns]
-    gdf_out = gpd.GeoDataFrame(gdf_m[keep_cols + ["geometry"]].to_crs("EPSG:4326"), crs="EPSG:4326")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--layer", required=True)
+    ap.add_argument("--dedup_meters", type=float, default=25.0,
+                    help="Pas de déduplication spatiale (~m). Utilisé si SAVE_ALL=False.")
+    ap.add_argument("--mask-layer", help="Couche masque dans le GPKG --out (ex: commune_uc)")
+    ap.add_argument("--mask-buffer", type=float, default=0.0, help="Buffer (m) si le masque n'est pas polygonal")
+    ap.add_argument("--page-limit", type=int, default=int(os.getenv("M2SIG_IMG_PAGE_LIMIT","1000")))
+    args = ap.parse_args()
 
-    save_layer(gdf_out, GPKG, "mly_images")
-    print(f"[mly_images] {len(gdf_out)} images (1 par ~{int(DEDUP_M)} m), tiles={tiles}, pages={total_pages}, window={start_iso}→{end_iso}, SAVE_ALL={SAVE_ALL}")
+    token = (os.getenv("MAPILLARY_TOKEN") or "").strip()
+    if not token:
+        raise SystemExit("MAPILLARY_TOKEN manquant dans .env")
+
+    cli = MapillaryClient(
+        token=token,
+        base_url="https://graph.mapillary.com",
+        max_retries=int(os.getenv("HTTP_MAX_RETRIES", "5")),
+        timeout=int(os.getenv("HTTP_TIMEOUT_S", "30")),
+    )
+
+    start, end = _recent_window()
+    save_all = (os.getenv("M2SIG_SAVE_ALL", "1").strip().lower() in {"1", "true", "yes"})
+    layer_all = f"{args.layer}_all_recent"
+
+    # -----------------------
+    # 1) Déterminer les tuiles à requêter
+    # -----------------------
+    mask_geom = None
+    tiles = None
+
+    if args.mask_layer:
+        # collecte guidée par le polygone (pas besoin de BBOX)
+        mask_geom = _load_mask_polygon(args.out, args.mask_layer, args.mask_buffer)
+        tiles = _tiles_for_mask(mask_geom)
+        print(f"[mly_images] collecte par masque '{args.mask_layer}': {len(tiles)} tuile(s)")
+    else:
+        # fallback BBOX (ENV obligatoire)
+        bbox = _bbox()
+        print(f"[env] BBOX={bbox}")
+        tiles = split_bbox(bbox)
+        print(f"[mly_images] collecte par BBOX: {len(tiles)} tuile(s)")
+
+    # -----------------------
+    # 2) Téléchargement depuis l'API (tuiles)
+    # -----------------------
+    items: List[Dict[str, Any]] = []
+    for bb in tiles:
+        items.extend(fetch_images_bbox(cli, list(bb), page_limit=args.page_limit))
+
+    # -----------------------
+    # 3) Conversion → GeoDataFrame
+    # -----------------------
+    if items:
+        gdf = gpd.GeoDataFrame(items, geometry="geometry", crs="EPSG:4326")
+    else:
+        print("[mly_images] 0 image trouvée par l'API sur ces tuiles.")
+        gdf = gpd.GeoDataFrame(
+            {"image_id": pd.Series(dtype="object"),
+             "sequence_id": pd.Series(dtype="object"),
+             "captured_at": pd.Series(dtype="datetime64[ns, UTC]")},
+            geometry=gpd.GeoSeries(dtype="geometry"),
+            crs="EPSG:4326",
+        )
+
+    # 3.b) Clip au masque (si fourni) pour avoir 100% Uccle only
+    if mask_geom is not None and not gdf.empty:
+        before = len(gdf)
+        gdf = gdf[gdf.geometry.intersects(mask_geom)]
+        print(f"[mly_images] clip masque '{args.mask_layer}': {before} → {len(gdf)}")
+
+    # -----------------------
+    # 4) Sauvegarde “all_recent”
+    # -----------------------
+    _save_gpkg(gdf, args.out, layer_all)
+
+    # -----------------------
+    # 5) Sélection finale (toutes ou dédupliquées) + sauvegarde
+    # -----------------------
+    if save_all:
+        selected = gdf
+        print(f"[mly_images] {len(selected)} images (toutes), fenêtre={start.isoformat()}→{end.isoformat()}, SAVE_ALL=True")
+    else:
+        selected = _dedup_by_distance(gdf, args.dedup_meters)
+        print(f"[mly_images] {len(selected)} images (≈1 par ~{int(args.dedup_meters)} m), fenêtre={start.isoformat()}→{end.isoformat()}, SAVE_ALL=False")
+
+    _save_gpkg(selected, args.out, args.layer)
 
 if __name__ == "__main__":
     run()

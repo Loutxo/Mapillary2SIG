@@ -1,7 +1,27 @@
 # Mapping object_value -> thème + (optionnel) tag d’anomalie
 # NB: ce mapping est heuristique et extensible selon tes besoins.
+# Valeurs typiques Mapillary (ex: 'traffic_sign', 'bench', 'bollard', 'trash_can', 'street_light', 'bus_stop', 'advertisement', 'manhole', 'bicycle_parking', 'crosswalk', ...)
+NORMALIZE = {
+    "traffic-sign": "traffic_sign",
+    "traffic_sign": "traffic_sign",
+    "sign": "traffic_sign",
+    "bench": "bench",
+    "bollard": "bollard",
+    "trashcan": "trash_can",
+    "trash_can": "trash_can",
+    "litter": "trash",
+    "street_light": "street_light",
+    "lamp": "street_light",
+    "bus_stop": "bus_stop",
+    "advertisement": "advertisement",
+    "bicycle_parking": "bicycle_parking",
+    "manhole": "manhole",
+    "crosswalk": "crosswalk",
+}
 
+# Thèmes -> classes *normalisées*
 THEMES = {
+
     "Signalisation": {
         "values": {
             "object--traffic-sign",
@@ -31,8 +51,15 @@ THEMES = {
             "object--garbage-bag",
             "object--litter",
             "object--dumpster",
+            
         },
-        "anomalies": {"object--garbage-bag", "object--litter"},
+        "anomalies": {
+            "object--garbage-bag", 
+            "object--litter",
+            "object--waste-container",
+            "object--dumpster",
+            "object--trash-can",  
+        },
     },
     "Service Vert": {
         "values": {
@@ -60,12 +87,12 @@ THEMES = {
     },
 }
 
-# Inverse map pour lookup rapide
-OBJECT_TO_THEME = {}
-for theme, cfg in THEMES.items():
-    for v in cfg["values"]:
-        OBJECT_TO_THEME[v] = theme
+# Inverse map pour lookup rapide (robuste même si un thème n’a pas 'values')
+OBJECT_TO_THEME = {
+    v: theme
+    for theme, cfg in THEMES.items()
+    for v in cfg.get("values", set())
+}
 
-ANOMALY_VALUES = set()
-for theme, cfg in THEMES.items():
-    ANOMALY_VALUES |= cfg.get("anomalies", set())
+# Ensemble des valeurs considérées comme anomalies
+ANOMALY_VALUES = set().union(*(cfg.get("anomalies", set()) for cfg in THEMES.values()))

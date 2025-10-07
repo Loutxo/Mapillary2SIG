@@ -1,7 +1,7 @@
-mapillary-veille/
+mapillary2SIG/
 ├─ README.md
 ├─ .gitignore
-├─ .env.example
+├─ .env
 ├─ pyproject.toml  # (ou uv.lock / requirements.txt)
 ├─ Makefile
 ├─ docker/

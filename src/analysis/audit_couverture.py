@@ -1,120 +1,209 @@
-# src/analysis/audit_couverture.py
+# -*- coding: utf-8 -*-
+"""
+Audit de couverture (images Mapillary ↔ voirie)
+- Ne fabrique PAS de grille fallback : exige une couche voirie (par défaut 'voirie_uc')
+- Jointure spatiale (buffer en m) pour dater chaque tronçon avec 'last_seen'
+- Marque 'recent' selon M2SIG_RECENT_DAYS (env) et écrit:
+  * audit_rues (tous les tronçons, avec last_seen, days_since, recent)
+  * audit_rues_recent (seulement les récents)
+  * zones_a_capturer (les non-récents)
+"""
+
 from __future__ import annotations
+from pathlib import Path
 import os
-from datetime import datetime, timezone, timedelta
+import math
+import warnings
 
 import numpy as np
 import pandas as pd
 import geopandas as gpd
-from shapely.ops import unary_union
+from shapely.geometry import Point
+import fiona
+from dotenv import load_dotenv, find_dotenv
 
-# ---- Config ----
-try:
-    from src.config import GPKG
-except Exception:
-    GPKG = "uc_mapillary.gpkg"
 
-VOIRIE_GPKG  = os.getenv("VOIRIE_GPKG", "data/input/voirie_uc.gpkg")
-VOIRIE_LAYER = os.getenv("VOIRIE_LAYER", "highway_uc")
+# ---------------------------
+# Utilitaires .env + lecture
+# ---------------------------
 
-CRS_METRIC  = "EPSG:3812"                   # Belgique
-NEAR_IMG_M  = int(os.getenv("M2SIG_NEAR_M", "25"))    # rayon de couverture autour d'une image
-RECENT_DAYS = int(os.getenv("M2SIG_RECENT_DAYS", "30"))
-MIN_SEG_M   = float(os.getenv("M2SIG_MIN_SEG_M", "0"))  # longueur min pour sortir (0 = tout)
+def _load_env() -> None:
+    dotenv_path = find_dotenv(usecwd=True)
+    print(f"[env] .env: {dotenv_path or '(non trouvé)'}")
+    load_dotenv(dotenv_path=dotenv_path or None, override=False)
 
-def _list_layers(path: str) -> list[str]:
-    import fiona
+def _gpkg() -> str:
+    return os.getenv("GPKG_PATH", "data/uc_mapillary.gpkg")
+
+def _layers(path: str) -> set[str]:
     try:
-        return list(fiona.listlayers(path))
+        return set(fiona.listlayers(path))
     except Exception:
-        return []
+        return set()
 
-def _read_layer(path: str, layer: str) -> gpd.GeoDataFrame:
-    if not os.path.exists(path) or layer not in _list_layers(path):
-        return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
-    return gpd.read_file(path, layer=layer)
+def _read_layer(path: str, layer: str) -> gpd.GeoDataFrame | None:
+    if layer not in _layers(path):
+        return None
+    gdf = gpd.read_file(path, layer=layer)
+    return gdf
 
-def _save(gdf: gpd.GeoDataFrame, layer: str):
+# ---------------------------------
+# Parsing des timestamps « à tout faire »
+# ---------------------------------
+
+def _parse_ts(x):
+    if x is None:
+        return pd.NaT
+    # Déjà un Timestamp
+    if isinstance(x, pd.Timestamp):
+        # assure tz UTC
+        if x.tzinfo is None:
+            return x.tz_localize("UTC")
+        return x.tz_convert("UTC")
+    # Numérique: secondes / millisecondes
+    if isinstance(x, (int, float)) and not math.isnan(x):
+        # heuristique: > 10^12 → ms ; > 10^9 → s
+        v = float(x)
+        if v > 1e12:
+            return pd.to_datetime(v, unit="ms", utc=True)
+        if v > 1e9:
+            return pd.to_datetime(v, unit="s", utc=True)
+        # sinon on tente en ns (rare)
+        return pd.to_datetime(v, unit="ns", utc=True, errors="coerce")
+    # Chaîne ISO
     try:
-        from src.utils_geo import save_layer
-        save_layer(gdf, GPKG, layer)
+        return pd.to_datetime(x, utc=True, errors="coerce")
     except Exception:
-        gdf.to_file(GPKG, layer=layer, driver="GPKG")
+        return pd.NaT
 
-def run():
-    # 1) Charger voirie et images récentes (déjà dédupliquées)
-    voirie = _read_layer(VOIRIE_GPKG, VOIRIE_LAYER)
-    if len(voirie) == 0:
-        # fallback: essayer dans le GPKG principal
-        for lyr in ("highway_uc","voirie_uc","roads"):
-            voirie = _read_layer(GPKG, lyr)
-            if len(voirie): break
-    if len(voirie) == 0:
-        raise RuntimeError("Aucune couche voirie trouvée.")
+def _pick_best_ts(df: pd.DataFrame) -> pd.Series:
+    """
+    Choisit la meilleure colonne temporelle parmi diverses variantes possibles.
+    Renvoie une Series tz-aware (UTC).
+    """
+    candidates = [
+        "captured_at", "captured_at_any", "captured_at_any_ts",
+        "first_seen_at", "last_seen_at", "created_at", "datetime",
+        "any_ts", "ts"
+    ]
+    cols = [c for c in candidates if c in df.columns]
+    if not cols:
+        return pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns, UTC]")
+    s = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns, UTC]")
+    for c in cols:
+        part = df[c].apply(_parse_ts)
+        s = s.fillna(part)
+    return s
 
-    imgs = _read_layer(GPKG, "mly_images")
-    if len(imgs) == 0:
-        raise RuntimeError("mly_images est vide (lance d'abord fetch_images).")
+# ---------------------------
+# Coeur de l’audit
+# ---------------------------
 
-    # 2) Harmonisation CRS
-    v_m = voirie.to_crs(CRS_METRIC)
-    i_m = imgs.to_crs(CRS_METRIC)
+def run() -> None:
+    _load_env()
+    gpkg = _gpkg()
 
-    # 3) Nettoyage / date
-    if "captured_at" in i_m.columns:
-        i_m["captured_at"] = pd.to_datetime(i_m["captured_at"], errors="coerce", utc=True)
-    if "created_at" in i_m.columns:
-        i_m["created_at"] = pd.to_datetime(i_m["created_at"], errors="coerce", utc=True)
-    i_m["any_ts"] = i_m.get("captured_at")
-    if "created_at" in i_m.columns:
-        i_m["any_ts"] = i_m["any_ts"].fillna(i_m["created_at"])
+    # paramètres
+    recent_days = int(os.getenv("M2SIG_RECENT_DAYS", "180"))
+    radius_m = float(os.getenv("AUDIT_RADIUS_M", "25"))
+    images_layers_preference = [
+        "mly_images_all_recent",  # si tu l'as sauvegardé
+        "mly_images"
+    ]
+    voirie_layer_candidates = [
+        os.getenv("VOIRIE_LAYER", "voirie_uc"),
+        "voirie_uc",
+        "voirie", "rues", "roads", "audit_rues"  # au cas où
+    ]
 
-    # 4) Fenêtre récente (glissante)
-    since = pd.Timestamp(datetime.now(timezone.utc) - timedelta(days=RECENT_DAYS))
-    i_recent = i_m[i_m["any_ts"] >= since].copy()
+    # --- Images
+    gdf_img = None
+    for lyr in images_layers_preference:
+        gdf_img = _read_layer(gpkg, lyr)
+        if gdf_img is not None and not gdf_img.empty:
+            break
+    if gdf_img is None or gdf_img.empty:
+        raise SystemExit("[audit] Aucune couche d'images trouvée (mly_images[_all_recent]).")
 
-    # 5) Longueurs + filtre longueur minimale
-    v_m["len_m"] = v_m.geometry.length
-    if MIN_SEG_M > 0:
-        v_m = v_m[v_m["len_m"] >= MIN_SEG_M].copy()
+    s_ts = _pick_best_ts(gdf_img).rename("captured_at")
+    gdf_img = gdf_img.copy()
+    gdf_img["captured_at"] = s_ts
+    nn = gdf_img["captured_at"].notna().sum()
+    print(f"[audit] images disponibles: {len(gdf_img)}")
+    print(f"[audit] any_ts non-nuls: {nn}")
+    if nn:
+        ex = gdf_img.loc[gdf_img["captured_at"].notna(), "captured_at"].head(3).astype(str).tolist()
+        print(f"[audit] échantillon dates: {ex}")
 
-    # 6) Couverture récente = union tampon des images récentes
-    if len(i_recent):
-        cover_union = unary_union([g.buffer(NEAR_IMG_M) for g in i_recent.geometry if g is not None])
+    # Filtre temporel (fenêtre glissante)
+    t_now = pd.Timestamp.now(tz="UTC")
+    t_cut = t_now - pd.Timedelta(days=recent_days)
+    gdf_recent = gdf_img[gdf_img["captured_at"] >= t_cut].copy()
+    print(f"[audit] images récentes retenues: {len(gdf_recent)} (fenêtre={recent_days} j)")
+    if gdf_recent.empty:
+        warnings.warn("[audit] Aucune image récente dans la fenêtre. Les couches 'recent' seront vides.")
+
+    # --- Voirie
+    gdf_v = None
+    for cand in voirie_layer_candidates:
+        cand = cand.strip()
+        if not cand:
+            continue
+        tmp = _read_layer(gpkg, cand)
+        if tmp is not None and not tmp.empty:
+            gdf_v = tmp
+            voirie_layer = cand
+            break
+
+    if gdf_v is None or gdf_v.empty:
+        raise SystemExit(
+            "[audit] Aucune couche voirie trouvée (ex: 'voirie_uc'). "
+            "Ajoute cette couche dans le GeoPackage ou donne VOIRIE_LAYER dans .env."
+        )
+
+    # Normaliser la géométrie en LineString
+    if gdf_v.geom_type.isin(["MultiLineString"]).any():
+        gdf_v = gdf_v.explode(index_parts=True, ignore_index=True)
+    gdf_v = gdf_v.set_index(gdf_v.index.astype("int64"))
+
+    # --- Jointure spatiale (buffer images ↔ lignes)
+    img_m = gdf_recent.to_crs("EPSG:3857")
+    v_m = gdf_v.to_crs("EPSG:3857")
+
+    if not img_m.empty:
+        buf = img_m.buffer(radius_m)
+        gbuf = gpd.GeoDataFrame(img_m[["captured_at"]], geometry=buf, crs=img_m.crs)
+        joined = gpd.sjoin(v_m, gbuf, how="left", predicate="intersects")
+        # Agrégation par index des tronçons
+        idx_levels = list(range(joined.index.nlevels)) if isinstance(joined.index, pd.MultiIndex) else 0
+        agg = (
+            joined.groupby(level=idx_levels)[["captured_at"]]
+                .max()
+                .rename(columns={"captured_at": "last_seen"})
+        )
+        out = v_m.join(agg, how="left")
     else:
-        cover_union = None
+        out = v_m.copy()
+        out["last_seen"] = pd.NaT
 
-    if cover_union and not cover_union.is_empty:
-        inter = v_m.geometry.intersection(cover_union)
-        v_m["covered_recent_m"] = inter.length
-    else:
-        v_m["covered_recent_m"] = 0.0
+    # Résultats en WGS84 + colonnes utiles
+    out = out.to_crs("EPSG:4326")
+    out["last_seen"] = out["last_seen"].astype("datetime64[ns, UTC]")
+    out["days_since"] = (t_now - out["last_seen"]).dt.days
+    out["recent"] = out["last_seen"].notna() & (out["last_seen"] >= t_cut)
 
-    with np.errstate(divide="ignore", invalid="ignore"):
-        pct = 100.0 * (v_m["covered_recent_m"] / v_m["len_m"])
-    v_m["pct_couv_recent"] = np.where(np.isfinite(pct), pct, 0.0).round(1)
+    # Sauvegarde
+    out_all = out.copy()
+    out_recent = out_all[out_all["recent"]].copy()
+    out_to_capture = out_all[~out_all["recent"]].copy()
 
-    # 7) Dernière photo récente par tronçon (max ts dans un buffer NEAR_IMG_M)
-    v_buf = v_m.copy()
-    v_buf.geometry = v_buf.geometry.buffer(NEAR_IMG_M)
-    if len(i_recent):
-        join = gpd.sjoin(i_recent[["geometry","any_ts"]], v_buf[["geometry"]], how="inner", predicate="intersects")
-        agg  = join.groupby("index_right")["any_ts"].max()
-        v_m.loc[agg.index, "derniere_photo_recent"] = agg.values
-    else:
-        v_m["derniere_photo_recent"] = pd.NaT
+    out_all.to_file(gpkg, layer="audit_rues", driver="GPKG")
+    out_recent.to_file(gpkg, layer="audit_rues_recent", driver="GPKG")
+    out_to_capture.to_file(gpkg, layer="zones_a_capturer", driver="GPKG")
 
-    v_m["visited_recent"] = v_m["derniere_photo_recent"].notna()
+    print(f"[audit_rues] {len(out_all)} tronçons (≤ {recent_days} jours, rayon={int(radius_m)} m, voirie={voirie_layer})")
+    print(f"[zones_a_capturer]  {len(out_to_capture)} tronçons à planifier")
 
-    # 8) Sorties
-    audit_recent = v_m.drop(columns=["len_m","covered_recent_m"], errors="ignore").to_crs("EPSG:4326")
-    zones = audit_recent[~audit_recent["visited_recent"]].copy()
-
-    _save(audit_recent, "audit_rues_recent")
-    _save(zones, "zones_a_capturer")
-
-    print(f"[audit_rues_recent] {len(audit_recent)} tronçons (≤ {RECENT_DAYS} jours, rayon={NEAR_IMG_M} m)")
-    print(f"[zones_a_capturer]  {len(zones)} tronçons à planifier")
 
 if __name__ == "__main__":
     run()

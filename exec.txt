@@ -1,5 +1,4 @@
-🧭 Workflow (du début à l’exécution IG)
-
+🧭 Workflow
 
 python -m venv .venv
 
@@ -10,90 +9,39 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 pip install -r requirements.txt
 
 Git
+git init
+git branch -M main
+git remote add origin https://github.com/Loutxo/Mapillary2SIG.git
+git add .
+git commit -m "first commit"
+git push -u origin main
+
 git status
 git add .
 git commit -m "Nettoyage complet du projet et réintégration du code source"
 git push
 
-# Découvrir les nœuds
-python -m src.cli universe discover-nodes
-python -m src.cli universe discover-nodes --node-id "ASSETS:US_ETF"
+# 1) Recrée les images pour assurer les colonnes *_str
+python -m src.mapillary.fetch_images --out data/uc_mapillary.gpkg --layer mly_images
 
-#Construire l’univers complet (une fois)
-python -m src.cli universe build-alpaca --limit 0 --include-etf --include-crypto
+# 2) Détections
+python -m src.mapillary.fetch_sequences --out data/uc_mapillary.gpkg --layer mly_sequences
+python -m src.mapillary.fetch_mapfeatures --out data/uc_mapillary.gpkg  --layer mly_mapfeatures --points-layer mly_points --signs-layer mly_traffic_signs
+python -m src.mapillary.fetch_detections     --out data/uc_mapillary.gpkg --layer mly_detections_px
+python -m src.mapillary.fetch_detections_px  --out data/uc_mapillary.gpkg --layer mly_detections_px
 
-#Construire une shortlist (quelques centaines)
-python -m src.cli universe shortlist `
-  --min-price 5 `
-  --min-avg-dollar-vol 20000000 `
-  --sniff-days 90 `
-  --target-size 600 `
-  --limit-candidates 0 `
-  --no-include-crypto
+# 3) Séquences (si besoin)
+python -m src.mapillary.fetch_sequences --out data/uc_mapillary.gpkg --layer mly_sequences
 
-#Ajouter la crypto avec seuils & quota distincts
+# 4) Audit + tableaux
+python -m src.analysis.audit_couverture
+python -m src.analysis.build_dashboards
 
-python -m src.cli universe shortlist `
-  --min-price 5 --min-avg-dollar-vol 20000000 --sniff-days 90 --target-size 600 `
-  --ext-min-avg-dollar-vol 8000000 --ext-sniff-days 90 --ext-quota 100 `
-  --exchanges NYSE,NASDAQ --limit-candidates 0 `
-  --include-crypto
+python -m src.mapillary.fetch_images --out data/uc_mapillary.gpkg --layer mly_images --mask-layer commune_uc --page-limit 1000
+python -m src.mapillary.fetch_sequences --out data/uc_mapillary.gpkg --layer mly_sequences
+python -m src.mapillary.fetch_mapfeatures --out data/uc_mapillary.gpkg --layer mly_mapfeatures --points-layer mly_points --signs-layer mly_traffic_signs --mask-layer commune_uc --no-bbox-clip
+python -m src.mapillary.fetch_detections --out data/uc_mapillary.gpkg --layer mly_detections --source-layer mly_images --mask-layer commune_uc --page-limit 1000
+python -m src.mapillary.fetch_detections_px --out data/uc_mapillary.gpkg --layer mly_detections_px --source-layer mly_images --mask-layer commune_uc --page-limit 1000
 
-
-python -m src.cli universe shortlist `
-  --min-price 5 --min-avg-dollar-vol 20000000 --sniff-days 90 --target-size 600 `
-  --include-crypto --crypto-min-price 5 --crypto-min-avg-dollar-vol 5000000 --crypto-sniff-days 90 --crypto-quota 120
-
-
-Prévisions & features
-python -m src.cli forecast --h 32
-python -m src.cli forecast --h 32 --shortlist-json data/universe_shortlist.json
-python -m src.cli features
-
-Scan (LLM + gardes + news)
-python -m src.cli scan --news-window 48
-
-Portefeuille (plan)
-python -m src.cli portfolio
-
-Exécuter chez IG (optionnel)
-python -m src.cli portfolio --do-exec
-python -m src.cli portfolio --do-exec --no-recompute
-
-Tout en une commande (end-to-end)
-
-# AVEC WFO :
-python -m src.cli run-all --with-wfo --wfo-h 32 --wfo-train-months 12 --wfo-test-months 3 --wfo-step-months 3 --wfo-calibrator conformal --wfo-theta 0.005 --wfo-k 0.8
-
-# SANS WFO :
-python -m src.cli run-all --no-with-wfo
-
-
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\.venv\Scripts\activate
-python -m src.cli universe discover-nodes
-python -m src.cli universe build-series --tf D --lookback 2400
-python -m src.cli forecast --h 32
-python -m src.cli wfo --h 32 --train-months 12 --test-months 3 --step-months 3
-python -m src.cli features
-python -m src.cli scan --news-window 48
-python -m src.cli portfolio
-python -m src.cli run-all --with-wfo --wfo-h 32 --wfo-train-months 12 --wfo-test-months 3 --wfo-step-months 3 --wfo-calibrator conformal --wfo-theta 0.005 --wfo-k 0.8
-python -m src.cli portfolio --do-exec
-
-# Healthchecks
-python -m scripts.alpaca_check
-
-# pipeline
-python -m src.cli run-all --rebuild-shortlist False
-# ou modules
-python -m src.cli forecast --h 32 --limit 50
-
-Petit pense-bête (workflow complet)
-universe build-from-assets → data/universe.csv propre.
-universe shortlist ... → data/universe_shortlist.json.
-universe build-series ... (ou backfill run ...) → cache/series/*.parquet.
-forecast --shortlist-json ... → cache/forecast/*.json.
-features → cache/features/*.parquet.
-scan --shortlist-json ... → cache/scan/top.json.
-portfolio [--exec] → cache/portfolio/last_plan.json (+ exécution si --exec).
+python -m src.analysis.audit_couverture
+python -m src.analysis.build_dashboards

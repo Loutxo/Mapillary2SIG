@@ -1,166 +1,203 @@
+# -*- coding: utf-8 -*-
 # src/mapillary/fetch_detections_px.py
 from __future__ import annotations
-import json, os
+import argparse, os, json
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone, timedelta
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional, Tuple
+import pandas as pd, geopandas as gpd
+from shapely.geometry import box
+from shapely.ops import unary_union
+try:
+    from dotenv import load_dotenv; load_dotenv()
+except Exception:
+    pass
 
-import pandas as pd
-import geopandas as gpd
-from shapely.geometry import Polygon, shape
+from .client import MapillaryClient
 
-from src.mapillary.client import MapillaryClient
-from src.config import MAP_TOKEN, GPKG
-from src.utils_geo import save_layer
+# ---------- BBOX helpers ----------
+def _parse_bbox_str(raw: str) -> Tuple[float,float,float,float]:
+    p=[t.strip() for t in raw.strip().replace('[','').replace(']','').split(',') if t.strip()]
+    if len(p)!=4: raise RuntimeError(f"BBOX invalide: {raw!r}")
+    x1,y1,x2,y2=map(float,p)
+    if x1>=x2 or y1>=y2: raise RuntimeError(f"BBOX invalide (min>=max): {raw!r}")
+    return (x1,y1,x2,y2)
 
-# ------- paramètres via .env -------
-OBJECT_VALUES = [v for v in os.getenv(
-    "M2SIG_OBJECT_VALUES",
-    ",".join([
-        # Signalisation / marquages
-        "object--traffic-sign","object--traffic-light","object--road-marking","object--crosswalk-plain",
-        # Voirie
-        "object--pothole","object--manhole","object--drain","object--speed-bump","object--curb",
-        # Propreté
-        "object--trash-can","object--dumpster","object--waste-container","object--garbage-bag","object--litter",
-        # Mobilier / éclairage
-        "object--bench","object--bollard","object--street-light","object--pole","object--bus-stop","object--fence",
-        # Végétation
-        "object--tree","object--bush","object--vegetation","object--grass","object--plant",
-    ])
-).split(",") if v]
+def _bbox_from_env() -> Optional[Tuple[float,float,float,float]]:
+    for k in ("BBOX","COMMUNE_BBOX"):
+        raw=(os.getenv(k,'') or '').strip()
+        if raw:
+            try: return _parse_bbox_str(raw)
+            except Exception: pass
+    return None
 
-DET_WORKERS     = int(os.getenv("M2SIG_DET_WORKERS", "6"))
-DET_MAX_IMAGES  = int(os.getenv("M2SIG_DET_MAX_IMAGES", "5000"))
-
-# Pixels : ne traiter que des images très récentes (QA)
-DET_RECENT_ONLY = os.getenv("M2SIG_DET_RECENT_ONLY", "1") == "1"
-#  - depuis le début du mois courant (current_month) ou une fenêtre glissante en jours (days)
-DET_SINCE_MODE  = os.getenv("M2SIG_DET_SINCE_MODE", "current_month")  # current_month | days
-DET_SINCE_DAYS  = int(os.getenv("M2SIG_DET_SINCE_DAYS", "30"))
-
-def _since_ts() -> pd.Timestamp:
-    now = datetime.now(timezone.utc).replace(microsecond=0)
-    if DET_SINCE_MODE == "days":
-        return pd.Timestamp(now - timedelta(days=DET_SINCE_DAYS), tz="UTC")
-    # default: début du mois courant
-    first_this = now.replace(day=1, hour=0, minute=0, second=0)
-    return pd.Timestamp(first_this, tz="UTC")
-
-def _combine_ts(df: gpd.GeoDataFrame) -> pd.Series:
-    """Combine les champs temps possibles en un seul timestamp UTC (captured > created)."""
-    ts = None
-    for name in ("captured_at_str", "captured_at", "created_at_str", "created_at"):
-        if name in df.columns:
-            ser = pd.to_datetime(df[name], errors="coerce", utc=True)
-            ts = ser if ts is None else ts.fillna(ser)
-    if ts is None:
-        ts = pd.Series([pd.NaT] * len(df))
-    return ts
-
-def _parse_px_geometry(geom):
+def _bbox_from_gpkg(path: str, src_layer: str) -> Optional[Tuple[float,float,float,float]]:
+    if not os.path.exists(path): return None
     try:
-        if isinstance(geom, dict):
-            g = shape(geom)
-            if isinstance(g, Polygon):
-                minx, miny, maxx, maxy = g.bounds
-                return g.wkt, f"{minx:.6f},{miny:.6f},{maxx:.6f},{maxy:.6f}"
+        g=gpd.read_file(path, layer=src_layer)
+        if not g.empty:
+            minx,miny,maxx,maxy=g.total_bounds
+            dx=(maxx-minx)*0.01 or 1e-6; dy=(maxy-miny)*0.01 or 1e-6
+            return (minx-dx,miny-dy,maxx+dx,maxy+dy)
     except Exception:
-        pass
-    return None, None
+        return None
+    return None
 
-def _fetch_one_image(cli: MapillaryClient, image_id: str, obj_values_param: str) -> List[Dict[str, Any]]:
-    rows = []
-    after = None
-    while True:
-        params = {
-            "fields": "id,object_value,geometry,created_at",
-            "object_values": obj_values_param,
-            "limit": 200,
-        }
-        if after:
-            params["after"] = after
-        js = cli.get(f"{image_id}/detections", params)
-        data = js.get("data", [])
-        for it in data:
-            px_raw = it.get("geometry")
-            px_wkt_norm, px_bbox_norm = _parse_px_geometry(px_raw)
-            if not isinstance(px_raw, (str, bytes)):
-                try:
-                    px_raw = json.dumps(px_raw, ensure_ascii=False)
-                except Exception:
-                    px_raw = None
-            rows.append({
-                "det_id": it.get("id"),
-                "image_id": image_id,
-                "object_value": it.get("object_value"),
-                "created_at": it.get("created_at"),
-                "px_wkt_norm": px_wkt_norm,
-                "px_bbox_norm": px_bbox_norm,
-                "px_geometry_raw": px_raw,
-            })
-        after = (js.get("paging") or {}).get("cursors", {}).get("after")
-        if not after:
-            break
-    return rows
+def _resolve_bbox(arg_bbox: Optional[str], out_path: str, src_layer: str) -> Tuple[float,float,float,float]:
+    if arg_bbox: return _parse_bbox_str(arg_bbox)
+    b=_bbox_from_env()
+    if b: return b
+    b=_bbox_from_gpkg(out_path, src_layer)
+    if b: return b
+    raise RuntimeError("Aucune BBOX trouvée (--bbox / ENV / GPKG images).")
 
-def run(source_layer: str = "mly_images"):
-    # 0) lire la source d’images (dédupliquées) écrite par fetch_images
-    imgs = gpd.read_file(GPKG, layer=source_layer)
-    if len(imgs) == 0:
-        print(f"[mly_detections_px] aucun point image dans {source_layer} → arrêt")
-        save_layer(gpd.GeoDataFrame(geometry=[], crs="EPSG:4326"), GPKG, "mly_detections_px")
+def _load_mask_polygon(gpkg_path: str, layer_name: str, buffer_m: float = 0.0):
+    """
+    Charge une couche (quelque soit son CRS) et renvoie un polygone masque en EPSG:4326.
+    - Si non-polygone, on bufferise en mètres (EPSG:3857) avant union.
+    - Détection heuristique de CRS "mètres" (3857 / 31370) quand le CRS est manquant ou incohérent.
+    """
+    g = gpd.read_file(gpkg_path, layer=layer_name)
+    if g.empty:
+        raise RuntimeError(f"Masque vide: {layer_name}")
+
+    # --- Harmonisation CRS → 4326
+    guess_crs = None
+    if g.crs is None:
+        guess_crs = 4326
+        # heuristique si les bornes ressemblent à des mètres
+        minx, miny, maxx, maxy = g.total_bounds
+        if max(abs(minx), abs(maxx)) > 180 or max(abs(miny), abs(maxy)) > 90:
+            # Belgique : Lambert 72 (31370) ou WebMercator (3857)
+            guess_crs = 31370 if (100000 < maxx < 400000 and 100000 < maxy < 400000) else 3857
+        print(f"[mask] CRS manquant → on suppose EPSG:{guess_crs}")
+        g = g.set_crs(guess_crs)
+
+    # si pas en 4326, on reprojette
+    if g.crs.to_epsg() != 4326:
+        print(f"[mask] reprojection {g.crs.to_string()} → EPSG:4326")
+        g = g.to_crs(4326)
+
+    # --- Construction du polygone masque
+    if g.geom_type.isin(["Polygon", "MultiPolygon"]).any():
+        from shapely.ops import unary_union
+        geom = unary_union(g.geometry)
+    else:
+        # buffer en mètres si non-polygone
+        g3857 = g.to_crs(3857)
+        from shapely.ops import unary_union
+        geom = unary_union(g3857.buffer(buffer_m).geometry).to_crs(4326)
+
+    return geom
+
+# ---------- API ----------
+# Liste "large" par défaut ≈ All points (mobilier) + feux + marquages
+DEFAULT_PX_VALUES = [
+    "object--traffic-sign","object--traffic-light","object--street-light","object--pole","object--utility-pole",
+    "object--bench","object--bollard","object--bike-rack","object--trash-can","object--dumpster",
+    "object--waste-container","object--garbage-bag","object--litter","object--barrier--temporary",
+    "object--traffic-cone","object--bus-stop","object--mailbox","object--parking-meter","object--phone-booth",
+    "object--cctv-camera","object--manhole","object--catch-basin","object--drain","object--fire-hydrant",
+    "object--junction-box","object--sign--advertisement","object--sign--information","object--sign--store",
+    "object--water-valve","object--road-marking","object--crosswalk-plain"
+]
+def _px_values_from_env() -> List[str]:
+    raw = (os.getenv("M2SIG_OBJECT_VALUES","") or "").strip().lower()
+    if not raw or raw in ("all","*","default"):
+        return DEFAULT_PX_VALUES
+    return [t for t in (s.strip() for s in raw.split(",")) if t]
+
+def _fetch_image_detections(cli: MapillaryClient, image_id: str, obj_values: List[str], page_limit: int) -> List[Dict[str,Any]]:
+    # Edge canonique: "/{id}/detections"
+    params = {
+        "fields": "id,value,geometry,created_at",
+        "object_values": ",".join(obj_values),
+        "limit": str(page_limit),
+    }
+    out: List[Dict[str,Any]] = []
+    try:
+        for page in cli.paginate(f"{image_id}/detections", params):
+            out.extend(page if isinstance(page, list) else page.get("data", []))
+    except Exception as e:
+        print(f"[warn] {image_id}/detections -> {e}")
+    return out
+
+# ---------- main ----------
+def run():
+    ap=argparse.ArgumentParser(description="Détections 'pixels' → ancrées au point image; clip final BBOX/masque.")
+    ap.add_argument("--out", required=True, help="GeoPackage de sortie")
+    ap.add_argument("--layer", default="mly_detections_px", help="Nom de couche de sortie")
+    ap.add_argument("--source-layer", default="mly_images", help="Couche d’images source (id/image_id, géométrie point)")
+    ap.add_argument("--bbox", help='"minx,miny,maxx,maxy" (sinon ENV BBOX/COMMUNE_BBOX ou bounds de la couche images)')
+    ap.add_argument("--workers", type=int, default=int(os.getenv("M2SIG_WORKERS","6")))
+    ap.add_argument("--page-limit", type=int, default=int(os.getenv("M2SIG_PX_PAGE_LIMIT","1000")), help="Taille de page API")
+    ap.add_argument("--mask-layer", help="Couche du GPKG --out à utiliser comme masque (ex: commune_uc)")
+    ap.add_argument("--mask-buffer", type=float, default=0.0, help="Buffer (m) si le masque n'est pas polygonal")
+    ap.add_argument("--clip-bbox", action="store_true", default=True)
+    args=ap.parse_args()
+
+    bbox=_resolve_bbox(args.bbox, args.out, args.source_layer)
+    minx,miny,maxx,maxy=bbox
+    print(f"[mly_detections_px] BBOX: {bbox}")
+
+    imgs=gpd.read_file(args.out, layer=args.source_layer)
+    if imgs.empty:
+        print(f"[mly_detections_px] couche source vide: {args.source_layer}")
+        gpd.GeoDataFrame(geometry=[], crs="EPSG:4326").to_file(args.out, layer=args.layer, driver="GPKG")
         return
 
-    # 1) filtrer: seulement images très récentes si demandé
-    if DET_RECENT_ONLY:
-        imgs = imgs.copy()
-        imgs["ts"] = _combine_ts(imgs)
-        since = _since_ts()
-        imgs = imgs[imgs["ts"] >= since]
-        print(f"[mly_detections_px] filtre récent: {DET_SINCE_MODE} → since={since.isoformat()}, images gardées={len(imgs)}")
+    bbox_poly=box(minx,miny,maxx,maxy)
+    mask_geom = _load_mask_polygon(args.out, args.mask_layer, args.mask_buffer) if args.mask_layer else None
 
-    if len(imgs) == 0:
-        save_layer(gpd.GeoDataFrame(geometry=[], crs="EPSG:4326"), GPKG, "mly_detections_px")
-        print("[mly_detections_px] 0 image à traiter après filtre récent")
-        return
+    # Sous-ensemble d’images dans la BBOX (on reclippera au masque à la fin)
+    imgs=imgs[imgs.geometry.within(bbox_poly)].copy()
+    id_col = "id" if "id" in imgs.columns else ("image_id" if "image_id" in imgs.columns else None)
+    if id_col is None: raise RuntimeError("La couche images ne contient pas 'id' ni 'image_id'.")
+    imgs["image_id"]=imgs[id_col].astype(str)
+    imgs=imgs[["image_id","geometry"]].drop_duplicates()
+    print(f"[mly_detections_px] images à traiter: {len(imgs)} (source={args.source_layer}, workers={args.workers})")
 
-    # 2) borner le volume + préparer la liste d’images
-    image_ids = imgs["image_id"].dropna().astype(str).unique().tolist()
-    if DET_MAX_IMAGES and len(image_ids) > DET_MAX_IMAGES:
-        image_ids = image_ids[:DET_MAX_IMAGES]
-    print(f"[mly_detections_px] images à traiter: {len(image_ids)} (source={source_layer}, workers={DET_WORKERS})")
+    cli=MapillaryClient()
+    px_values = _px_values_from_env()
+    print(f"[mly_detections_px] object_values: {len(px_values)} classes")
 
-    cli = MapillaryClient(MAP_TOKEN)
-    obj_values_param = ",".join(OBJECT_VALUES)
+    # Collecte parallèle
+    records: List[Dict[str,Any]]=[]
+    def _worker(row):
+        dets=_fetch_image_detections(cli, row.image_id, px_values, args.page_limit)
+        out=[]
+        for d in dets:
+            out.append({
+                "image_id": row.image_id,
+                "value": d.get("value"),
+                "object_value": d.get("value"),              # clé pour ta symbologie QGIS
+                "px_geometry_raw": json.dumps(d.get("geometry", {}), ensure_ascii=False),
+                "created_at": d.get("created_at")})
+        return out
 
-    # 3) parallélisation par image
-    rows_all: List[Dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=DET_WORKERS) as ex:
-        futs = {ex.submit(_fetch_one_image, cli, img_id, obj_values_param): img_id for img_id in image_ids}
-        done = 0
-        for fut in as_completed(futs):
-            done += 1
-            try:
-                rows_all.extend(fut.result())
-            except Exception as e:
-                print(f"[warn] image {futs[fut]}: {e}")
-            if done % 100 == 0:
-                print(f"[mly_detections_px] progress: {done}/{len(image_ids)} images")
+    with ThreadPoolExecutor(max_workers=args.workers) as ex:
+        fut=[ex.submit(_worker, r) for r in imgs.itertuples(index=False)]
+        for f in as_completed(fut):
+            records.extend(f.result())
 
-    # 4) ancrage géo = géom de l’image
-    df = pd.DataFrame(rows_all)
-    if len(df) == 0:
-        save_layer(gpd.GeoDataFrame(geometry=[], crs="EPSG:4326"), GPKG, "mly_detections_px")
-        print("[mly_detections_px] 0 détection")
-        return
+    if not records:
+        gpd.GeoDataFrame(geometry=[], crs="EPSG:4326").to_file(args.out, layer=args.layer, driver="GPKG")
+        print("[mly_detections_px] 0 détection"); return
 
-    gdf_img = imgs[["image_id", "geometry"]].copy()
-    gdf = df.merge(gdf_img, on="image_id", how="left")
-    gdf = gpd.GeoDataFrame(gdf, geometry="geometry", crs="EPSG:4326")
+    df=pd.DataFrame.from_records(records)
+    gdf=df.merge(imgs, on="image_id", how="left")
+    gdf=gpd.GeoDataFrame(gdf, geometry="geometry", crs="EPSG:4326")
 
-    save_layer(gdf, GPKG, "mly_detections_px")
-    print(f"[mly_detections_px] {len(gdf)} détections (pixels) → {GPKG}::mly_detections_px")
+    # Clip final
+    before=len(gdf)
+    if mask_geom is not None:
+        gdf=gdf[gdf.geometry.within(mask_geom)]
+        print(f"[mly_detections_px] clip masque '{args.mask_layer}': {before} → {len(gdf)}")
+    elif args.clip_bbox:
+        gdf=gdf[gdf.geometry.within(bbox_poly)]
+        print(f"[mly_detections_px] clip BBOX: {before} → {len(gdf)}")
 
-if __name__ == "__main__":
+    gdf.to_file(args.out, layer=args.layer, driver="GPKG")
+    print(f"[mly_detections_px] {len(gdf)} détections (pixels) → {args.out}::{args.layer}")
+
+if __name__=="__main__":
     run()
